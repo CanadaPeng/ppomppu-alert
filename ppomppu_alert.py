@@ -8,22 +8,41 @@ GitHub Actions에서 실행되며, 상태(마지막으로 본 글 번호)와 카
 사용법:
   python3 ppomppu_alert.py setup   # 최초 1회: 인가 코드 → 토큰 발급 → 테스트 메시지
   python3 ppomppu_alert.py run     # 새 글 확인 및 알림 (10분마다 자동 실행)
+
+환경변수(선택):
+  PPOMPPU_BOARD      게시판 id (기본 ppomppu)
+  PPOMPPU_PAGES      기본으로 읽는 목록 페이지 수 (기본 2)
+  PPOMPPU_MAX_PAGES  마지막으로 본 글까지 거슬러 올라갈 최대 페이지 수 (기본 25)
+  PPOMPPU_MAX_POSTS  한 번에 읽는 최대 글 수 (기본 500)
+  NET_RETRIES        네트워크 요청 재시도 횟수 (기본 4)
+  NET_TIMEOUT        요청 한 건의 타임아웃 초 (기본 20)
 """
 import html
+import http.cookiejar
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 BOARD = os.environ.get("PPOMPPU_BOARD") or "ppomppu"
-PAGES = int(os.environ.get("PPOMPPU_PAGES") or "2")
+PAGES = max(1, int(os.environ.get("PPOMPPU_PAGES") or "2"))
+MAX_PAGES = max(PAGES, int(os.environ.get("PPOMPPU_MAX_PAGES") or "25"))
+MAX_POSTS = max(20, int(os.environ.get("PPOMPPU_MAX_POSTS") or "500"))
 KEYWORDS = [k.strip() for k in (os.environ.get("KEYWORDS") or "두유").split(",") if k.strip()]
 REDIRECT_URI = os.environ.get("KAKAO_REDIRECT_URI") or "http://localhost/oauth"
 MAX_SEND = 10  # 한 번에 보내는 최대 알림 수
+
+RETRIES = max(1, int(os.environ.get("NET_RETRIES") or "4"))
+TIMEOUT = float(os.environ.get("NET_TIMEOUT") or "20")
+BACKOFF_BASE = float(os.environ.get("NET_BACKOFF_BASE") or "1.5")
+BACKOFF_MAX = 15.0
+PAGE_DELAY = 0.4  # 목록 페이지를 연달아 읽을 때의 간격(초)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -33,6 +52,10 @@ ANCHOR = re.compile(r"<a\s[^>]*href=[\"']([^\"']*view\.php\?[^\"']*)[\"'][^>]*>(
 TAG = re.compile(r"<[^>]+>")
 
 
+class NetworkError(urllib.error.URLError):
+    """재시도해도 해결되지 않은 네트워크 오류."""
+
+
 def env(name):
     value = os.environ.get(name, "").strip()
     if not value:
@@ -40,11 +63,73 @@ def env(name):
     return value
 
 
-def http(url, data=None, headers=None, timeout=20):
+def browser_headers(referer=None, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
+    headers = {
+        "User-Agent": UA,
+        "Accept": accept,
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+# 쿠키(pp_ck)가 없으면 뽐뿌가 목록 요청을 403으로 막는다. 쿠키를 받아 두는 opener를 공용으로 쓴다.
+COOKIE_JAR = http.cookiejar.CookieJar()
+OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(COOKIE_JAR))
+
+
+def _retry_delay(attempt, error):
+    """재시도 대기 시간: 지수 백오프 + 약간의 흔들림. Retry-After 가 있으면 그 값을 따른다."""
+    if isinstance(error, urllib.error.HTTPError):
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        if retry_after and retry_after.strip().isdigit():
+            return min(BACKOFF_MAX, float(retry_after))
+    delay = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** (attempt - 1)))
+    return delay * (1 + random.uniform(0, 0.2))
+
+
+def _is_transient(error):
+    """잠시 뒤 다시 해 보면 풀릴 만한 오류인지."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500 or error.code in (408, 425, 429)
+    return True  # 타임아웃·연결 실패·DNS·SSL 등
+
+
+def http(url, data=None, headers=None, timeout=TIMEOUT, retries=RETRIES):
+    """요청 한 건. 일시적 오류(타임아웃, URLError, HTTP 5xx/429)는 백오프를 두고 다시 시도한다."""
+    retries = max(1, retries)
     body = urllib.parse.urlencode(data).encode() if data is not None else None
-    req = urllib.request.Request(url, data=body, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, data=body, headers=headers or {})
+        try:
+            with OPENER.open(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if not _is_transient(e):
+                raise
+            if attempt >= retries:
+                raise
+            error, reason = e, f"HTTP {e.code}"
+        except OSError as e:  # URLError, TimeoutError, 연결 끊김, SSL 오류 포함
+            if attempt >= retries:
+                raise NetworkError(f"네트워크 오류로 {retries}회 실패 ({type(e).__name__}: {e}) — {url}") from e
+            error, reason = e, f"{type(e).__name__}: {e}"
+        delay = _retry_delay(attempt, error)
+        print(f"  [재시도 {attempt}/{retries - 1}] {url} — {reason} · {delay:.1f}초 뒤 다시 시도",
+              file=sys.stderr)
+        time.sleep(delay)
+
+
+def warm_up(referer):
+    """쿠키를 새로 받아 둔다(403이 났을 때 한 번)."""
+    COOKIE_JAR.clear()
+    req = urllib.request.Request(referer, headers=browser_headers(referer))
+    try:
+        with OPENER.open(req, timeout=TIMEOUT) as r:
+            r.read(2048)  # 본문은 필요 없고 Set-Cookie 만 받으면 된다
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- 뽐뿌 읽기
@@ -56,8 +141,28 @@ def board_url(no=None, mobile=False):
     return f"https://www.ppomppu.co.kr/zboard/view.php?id={BOARD}&no={no}"
 
 
+def list_url(page, mobile=False):
+    if mobile:
+        return f"https://m.ppomppu.co.kr/new/bbs_list.php?id={BOARD}&page={page}"
+    return f"https://www.ppomppu.co.kr/zboard/zboard.php?id={BOARD}&page={page}"
+
+
+TITLE_BLOCK = re.compile(r"<li[^>]*class=[\"'][^\"']*\btitle\b[^\"']*[\"'][^>]*>(.*?)</li>", re.S | re.I)
+NOISE = re.compile(r"<span[^>]*class=[\"'][^\"']*\b(?:rp|cmt|comment|reply)\b[^\"']*[\"'][^>]*>.*?</span>",
+                   re.S | re.I)
+
+
+def clean_text(fragment):
+    fragment = NOISE.sub(" ", fragment)  # 댓글 수 같은 덧붙은 표시는 뺀다
+    return " ".join(html.unescape(TAG.sub(" ", fragment)).split())
+
+
 def parse_posts(page_html):
-    """목록 HTML에서 {글번호: 제목} 추출. 한 글에 링크가 여러 개면 가장 긴 텍스트를 제목으로."""
+    """목록 HTML에서 {글번호: 제목} 추출. 한 글에 링크가 여러 개면 가장 긴 텍스트를 제목으로.
+
+    모바일 목록은 한 줄 전체(제목·시간·조회수·작성자)를 <a> 하나로 감싸므로, 안에 제목 칸이 있으면
+    그 칸만 쓴다(알림 문구가 지저분해지지 않도록).
+    """
     posts = {}
     for href, inner in ANCHOR.findall(page_html):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(html.unescape(href)).query)
@@ -66,7 +171,8 @@ def parse_posts(page_html):
         no = query.get("no", [""])[0]
         if not no.isdigit():
             continue
-        title = " ".join(html.unescape(TAG.sub(" ", inner)).split())
+        block = TITLE_BLOCK.search(inner)
+        title = clean_text(block.group(1) if block else inner)
         if len(title) > len(posts.get(int(no), "")):
             posts[int(no)] = title
     return {n: t for n, t in posts.items() if t}
@@ -88,12 +194,15 @@ def decode(raw):
 
 
 def get_page(url, referer):
-    return decode(http(url, headers={
-        "User-Agent": UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": referer,
-    }))
+    headers = browser_headers(referer)
+    try:
+        return decode(http(url, headers=headers))
+    except urllib.error.HTTPError as e:
+        if e.code not in (401, 403):
+            raise
+        print(f"  접속 쿠키를 새로 받고 다시 시도합니다 (HTTP {e.code}).", file=sys.stderr)
+        warm_up(referer)
+        return decode(http(url, headers=headers))
 
 
 def parse_rss(xml):
@@ -105,7 +214,7 @@ def parse_rss(xml):
             continue
         no = urllib.parse.parse_qs(urllib.parse.urlparse(html.unescape(link.group(1).strip())).query).get("no", [""])[0]
         if no.isdigit():
-            posts[int(no)] = " ".join(html.unescape(TAG.sub(" ", title.group(1))).split())
+            posts[int(no)] = clean_text(title.group(1))
     return {n: t for n, t in posts.items() if t}
 
 
@@ -113,27 +222,62 @@ def from_rss():
     return parse_rss(get_page(f"https://www.ppomppu.co.kr/rss.php?id={BOARD}", "https://www.ppomppu.co.kr/"))
 
 
-def from_mobile():
+def crawl(fetch_page, last, name):
+    """목록을 1페이지부터 넘겨 가며 last(마지막으로 본 글 번호)까지 거슬러 올라간다.
+
+    RSS 는 최근 15개만 주므로, 그 사이 글이 많이 올라오면 예전 코드는 그 글들을 아예 보지 못했다.
+    목록 페이지는 번호가 큰 순서로 내려가므로, 한 페이지의 가장 큰 번호가 last 이하가 되면
+    그 아래는 이미 본 글뿐이다. 무한 반복을 막으려고 페이지 수·글 수 상한을 둔다.
+
+    반환: (posts, complete) — complete 는 last 까지 닿았는지 여부.
+    """
     posts = {}
-    for page in range(1, PAGES + 1):
-        posts.update(parse_posts(get_page(
-            f"https://m.ppomppu.co.kr/new/bbs_list.php?id={BOARD}&page={page}", "https://m.ppomppu.co.kr/")))
-    return posts
+    complete = last is None  # 첫 실행이면 거슬러 올라갈 기준이 없다
+    limit = MAX_PAGES if last is not None else PAGES
+    prev_max = None
+    for page in range(1, limit + 1):
+        if page > 1:
+            time.sleep(PAGE_DELAY)
+        page_posts = parse_posts(fetch_page(page))
+        if not page_posts:
+            print(f"  [{name}] {page}페이지에 글이 없어 여기서 멈춥니다.", file=sys.stderr)
+            complete = True
+            break
+        posts.update(page_posts)
+        page_max = max(page_posts)
+
+        if prev_max is not None and page_max >= prev_max:
+            # 페이지 번호가 먹히지 않아 같은 목록이 반복되는 경우
+            print(f"  [{name}] {page}페이지가 앞 페이지와 같습니다. 페이지 이동이 되지 않아 멈춥니다.",
+                  file=sys.stderr)
+            break
+        prev_max = page_max
+
+        if last is not None and page_max <= last:
+            complete = True  # 이 페이지까지 왔으면 last 는 이미 지나왔다
+            break
+        if page >= PAGES and len(posts) >= MAX_POSTS:
+            print(f"  [{name}] 한 번에 읽는 글 수 상한({MAX_POSTS}개)에 닿아 멈춥니다.", file=sys.stderr)
+            break
+    else:
+        if last is not None:
+            print(f"  [{name}] 페이지 상한({limit}페이지)에 닿아 멈춥니다.", file=sys.stderr)
+
+    if last is not None and not complete:
+        print(f"  주의: 마지막으로 본 글({last})까지 닿지 못했습니다. 그보다 오래된 글 일부는 확인하지 못했을 수 있습니다.",
+              file=sys.stderr)
+    return posts, complete
 
 
-def from_desktop():
-    posts = {}
-    for page in range(1, PAGES + 1):
-        posts.update(parse_posts(get_page(f"{board_url()}&page={page}", "https://www.ppomppu.co.kr/")))
-    return posts
-
-
-def fetch_posts():
-    """RSS → 모바일 목록 → PC 목록 순서로 시도해서 처음 성공한 결과를 사용."""
+def fetch_posts(last=None):
+    """모바일 목록 → PC 목록 → RSS 순서로 시도해서 처음 성공한 결과를 사용."""
     errors = []
-    for name, source in (("RSS", from_rss), ("모바일 목록", from_mobile), ("PC 목록", from_desktop)):
+    for name, fetch_page in (
+        ("모바일 목록", lambda page: get_page(list_url(page, mobile=True), "https://m.ppomppu.co.kr/")),
+        ("PC 목록", lambda page: get_page(list_url(page), "https://www.ppomppu.co.kr/")),
+    ):
         try:
-            posts = source()
+            posts, complete = crawl(fetch_page, last, name)
         except urllib.error.HTTPError as e:
             errors.append(f"{name}: HTTP {e.code}")
             continue
@@ -141,9 +285,20 @@ def fetch_posts():
             errors.append(f"{name}: {type(e).__name__} {e}")
             continue
         if posts:
-            print(f"[{name}]에서 읽었습니다." + (f" (실패: {', '.join(errors)})" if errors else ""))
-            return posts
+            print(f"[{name}]에서 글 {len(posts)}개를 읽었습니다." + (f" (실패: {', '.join(errors)})" if errors else ""))
+            return posts, complete
         errors.append(f"{name}: 글을 찾지 못함")
+
+    try:  # 마지막 수단. 최근 15개만 오므로 그보다 오래된 글은 놓칠 수 있다.
+        posts = from_rss()
+        if posts:
+            print(f"[RSS]에서 글 {len(posts)}개를 읽었습니다. (RSS는 최근 15개만 제공해 그 사이 글이 많으면 일부를 "
+                  f"건너뛸 수 있습니다. 실패: {', '.join(errors)})", file=sys.stderr)
+            return posts, False
+        errors.append("RSS: 글을 찾지 못함")
+    except Exception as e:
+        errors.append(f"RSS: {type(e).__name__} {e}")
+
     sys.exit("오류: 뽐뿌 글 목록을 읽지 못했습니다. " + " / ".join(errors))
 
 
@@ -165,6 +320,8 @@ def kakao_token(params):
         return json.loads(http("https://kauth.kakao.com/oauth/token", params, {"Content-Type": FORM}))
     except urllib.error.HTTPError as e:
         sys.exit(f"오류: 카카오 토큰 요청 실패 (HTTP {e.code}) {e.read().decode(errors='replace')}")
+    except NetworkError as e:
+        sys.exit(f"오류: 카카오 토큰 요청 실패 — {e}")
 
 
 def save_refresh_token(token):
@@ -220,48 +377,59 @@ def setup():
 
 
 def run():
-    posts = fetch_posts()
+    raw_last = os.environ.get("LAST_SEEN_NO", "").strip()
+    last = int(raw_last) if raw_last.isdigit() else None
+
+    posts, complete = fetch_posts(last)
     newest = sorted(posts, reverse=True)
-    print(f"뽐뿌 목록에서 글 {len(posts)}개를 읽었습니다. 최신 글 5개:")
+    print(f"뽐뿌 목록에서 글 {len(posts)}개를 읽었습니다"
+          + (f" (마지막으로 본 글 {last}까지 확인)" if last is not None and complete else "")
+          + ". 최신 글 5개:")
     for n in newest[:5]:
         print(f"  {n}  {posts[n]}")
     print(f"감시 키워드: {', '.join(KEYWORDS)}")
 
     if os.environ.get("DRY_RUN"):
-        hits = [n for n in newest if matched_keyword(posts[n])]
-        print(f"[테스트 모드] 현재 목록 중 키워드가 들어간 글 {len(hits)}개:")
+        hits = [n for n in newest if (last is None or n > last) and matched_keyword(posts[n])]
+        print(f"[테스트 모드] 읽은 글 중 키워드가 들어간 글 {len(hits)}개:")
         for n in hits:
             print(f"  {n}  {posts[n]}")
         print("[테스트 모드] 카톡 발송과 상태 저장은 하지 않았습니다.")
         return
 
-    max_no = newest[0]
-    last = os.environ.get("LAST_SEEN_NO", "").strip()
-
-    if not last.isdigit():  # 첫 실행: 기준점만 잡고 시작 알림
+    if last is None:  # 첫 실행: 기준점만 잡고 시작 알림
         access = get_access_token()
         send_kakao(access, f"🔔 뽐뿌 키워드 알림을 시작합니다.\n키워드: {', '.join(KEYWORDS)}\n"
                            f"지금부터 새로 올라오는 글을 알려드립니다.", board_url())
-        gh_set("variable", "LAST_SEEN_NO", str(max_no))
-        print(f"첫 실행: 기준 글 번호를 {max_no}로 저장했습니다.")
+        gh_set("variable", "LAST_SEEN_NO", str(newest[0]))
+        print(f"첫 실행: 기준 글 번호를 {newest[0]}로 저장했습니다.")
         return
 
-    last = int(last)
-    new_hits = sorted(n for n in posts if n > last and matched_keyword(posts[n]))[-MAX_SEND:]
-    print(f"마지막으로 본 글 번호 {last} 이후 키워드 새 글: {len(new_hits)}개")
+    hits = sorted(n for n in posts if n > last and matched_keyword(posts[n]))
+    batch = hits[:MAX_SEND]
+    remaining = hits[MAX_SEND:]
+    print(f"마지막으로 본 글 번호 {last} 이후 키워드 새 글: {len(hits)}개 (이번에 {len(batch)}개 발송)")
 
-    access = get_access_token() if (new_hits or os.environ.get("DAILY")) else None
-    for n in new_hits:
+    access = get_access_token() if (batch or os.environ.get("DAILY")) else None
+    for n in batch:
         kw = matched_keyword(posts[n])
         try:
             send_kakao(access, f"🛒 뽐뿌 '{kw}' 새 글\n{posts[n]}", board_url(n), board_url(n, mobile=True))
             print(f"  발송: {n} {posts[n]}")
-        except RuntimeError:
-            gh_set("variable", "LAST_SEEN_NO", str(n - 1))  # 실패한 글부터 다음에 다시 시도
+        except RuntimeError as e:
+            # 이 글은 못 보냈으니 이 앞까지만 진행: 다음 실행에서 이 글부터 다시 시도한다
+            gh_set("variable", "LAST_SEEN_NO", str(max(last, n - 1)))
+            print(f"  실패: {n} {posts[n]} — {e}", file=sys.stderr)
             raise
 
-    if max_no > last:
-        gh_set("variable", "LAST_SEEN_NO", str(max_no))
+    if remaining:
+        mark = remaining[0] - 1  # 못 보낸 글이 다음 실행에서 다시 잡히도록 그 앞에서 멈춘다
+        print(f"한 번에 보내는 {MAX_SEND}개를 넘어 남은 {len(remaining)}개는 다음 실행에서 보냅니다.")
+    else:
+        mark = max(posts)
+    if mark > last:
+        gh_set("variable", "LAST_SEEN_NO", str(mark))
+        print(f"마지막으로 본 글 번호를 {mark}로 저장했습니다.")
 
 
 if __name__ == "__main__":
